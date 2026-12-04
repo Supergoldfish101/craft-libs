@@ -182,8 +182,8 @@ pub enum SonyLensStatus {
     /// Not an opcode: the model is validated, but not this coding or framing (linear YCbCr, a non-3:2 crop) or a
     /// table found only in the `SR2SubIFD`. The general conversion applies as for [`Self::NotValidatedModel`].
     NotValidatedMode,
-    /// A7CR distortion, or the alternate record's setting, is Off, unavailable, missing or unknown: the camera did
-    /// not correct distortion. The general conversion's lens warp, if any, is beside the opcodes.
+    /// The camera did not correct distortion (Off, unavailable, missing or unknown), on a validated body or in the
+    /// alternate record. The lens warp, if any, is beside the opcodes.
     CameraCorrectionDisabled,
     /// Validated scope with a measured no-op or an all-zero table.
     Neutral,

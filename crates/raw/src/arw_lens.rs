@@ -312,7 +312,7 @@ pub(super) fn corrections(
     (record, warp)
 }
 
-/// [`corrections`], plus the general conversion's lens warp where no validated conversion made an opcode (see
+/// [`corrections`], plus the lens warp for a file whose camera did not correct distortion (see
 /// [`crate::OpcodeLists::fallback_warp`]).
 pub(super) fn corrections_and_off_warp(
     bytes: &[u8],
@@ -363,6 +363,8 @@ pub(super) fn corrections_and_off_warp(
         && distortion_samples == Some(16)
         && (!a7cr || ((geometry.reference.width, geometry.reference.height) == A7CR_FRAME && geometry.image_crop == geometry.reference));
     let auto = distortion_setting.value.is_some_and(|s| matches!(s.meaning, SonySettingMeaning::Auto | SonySettingMeaning::ForcedAuto));
+    // Camera previews of both bodies leave geometry alone when the two copies of the setting agree on Off.
+    let off = agreed(&distortion_setting) && distortion_setting.value.is_some_and(|s| s.meaning == SonySettingMeaning::Off);
     let active = Rect::new(0, 0, geometry.storage_width, geometry.storage_height);
     // `enabled` stands for the camera having corrected distortion.
     let validated = |enabled: bool| match &distortion_table.value {
@@ -372,27 +374,28 @@ pub(super) fn corrections_and_off_warp(
     };
     // A usable alternate record owns distortion; a damaged one is never silently replaced by the older table.
     let alternate = extended_distortion.as_mut().is_some_and(|record| !extended::settle(record));
-    let warp = if alternate { None } else { validated(if a7cr { auto } else { true }) };
+    let warp = if alternate { None } else { validated(if a7cr { auto } else { !off }) };
     let mut distortion_status = match &distortion_table.value {
         None => SonyLensStatus::NoTable,
         Some(_) if warp.is_some() => SonyLensStatus::Applied,
         Some(_) if !validated_model => SonyLensStatus::NotValidatedModel,
         Some(_) if !in_mode => SonyLensStatus::NotValidatedMode,
-        Some(_) if a7cr && !auto => SonyLensStatus::CameraCorrectionDisabled,
+        Some(_) if if a7cr { !auto } else { off } => SonyLensStatus::CameraCorrectionDisabled,
         Some(table) if table.iter().all(|v| *v == 0) => SonyLensStatus::Neutral,
         Some(_) => SonyLensStatus::Rejected,
     };
-    // Sony never warps the stored samples, and the table describes the lens whatever the camera did with its own
-    // JPEG. Where no validated conversion made an opcode, the general one's warp rides beside `OpcodeList3`, which
-    // goes on describing what the camera did, so a renderer can still correct the lens.
-    let off_warp = if warp.is_some() {
-        None
-    } else {
-        match extended_distortion.as_ref() {
+    // Sony never warps the stored samples: the menu setting (Off, Low, ...) only says whether the camera corrected
+    // its own JPEG, and the table describes the lens either way. That warp rides beside `OpcodeList3`, which goes on
+    // describing what the camera did, so a renderer can still correct the lens: the validated conversion where the
+    // camera had it off, the general one for every other body and mode. "No parameters" gets none.
+    let recorded = distortion_setting.value.is_some_and(|s| s.meaning != SonySettingMeaning::Unavailable);
+    let mut off_warp = if warp.is_none() && recorded && !alternate { validated(true) } else { None };
+    if warp.is_none() && off_warp.is_none() {
+        off_warp = match extended_distortion.as_ref() {
             Some(record) if alternate => extended::general_warp(record, &geometry),
             _ => general_warp(&distortion_table, &distortion_setting, distortion_samples, &geometry),
-        }
-    };
+        };
+    }
     // the older table is set aside whether the record converts or not (its own status says which)
     if alternate && distortion_table.is_present() {
         distortion_status = SonyLensStatus::Superseded;
@@ -827,8 +830,8 @@ mod tests {
                 size: (32, 24),
                 sony_crop: Some([2, 2, 30, 20]),
                 default_crop: Some([2, 2, 30, 20]),
-                plain: plain(&TELE, 0),
-                sr2: Some(encrypted(&TELE, 0)),
+                plain: plain(&TELE, 17),
+                sr2: Some(encrypted(&TELE, 17)),
                 stored_key: KEY,
                 sr2_patch: None,
             }
@@ -954,11 +957,13 @@ mod tests {
         for order in [Little, Big] {
             for bigtiff in [false, true] {
                 for (model, warps, distortion_status) in
-                    [("ILCE-7CR", 0, SonyLensStatus::NotValidatedMode), ("ILCE-7RM4A", 1, SonyLensStatus::Applied)]
+                    [("ILCE-7CR", 0, SonyLensStatus::NotValidatedMode), ("ILCE-7RM4A", 0, SonyLensStatus::CameraCorrectionDisabled)]
                 {
                     let case = format!("{model} {order:?} bigtiff={bigtiff}");
                     let mut arw = Arw::new(model, order);
                     arw.bigtiff = bigtiff;
+                    arw.plain = plain(&TELE, 0);
+                    arw.sr2 = Some(encrypted(&TELE, 0));
                     let img = decode(&arw.build());
                     let s = sony(&img);
                     assert_eq!(img.opcodes.list3.len(), warps, "{case}");
@@ -987,9 +992,6 @@ mod tests {
                         native_3_2: true,
                     };
                     assert_eq!(s.geometry, geometry, "{case}");
-                    // the applied warp is the validated conversion of the raw IFD's table, as before
-                    let reference: Vec<Opcode> = distortion(model, &TELE, Rect::new(0, 0, 32, 24), crop).into_iter().collect();
-                    assert_eq!(img.opcodes.list3, reference, "{case}");
                     // DNG export keeps the warp and invents no Sony record
                     #[cfg(feature = "dng")]
                     {
@@ -998,6 +1000,24 @@ mod tests {
                         assert_eq!(back.opcodes.list3, img.opcodes.list3, "{case}");
                         assert_eq!(back.lens_metadata, LensMetadata::default(), "{case}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_distortion_respects_camera_off_with_a_nonzero_table() {
+        use SonyLensStatus::*;
+        for model in ["ILCE-7M3", "ILCE-7RM4A"] {
+            for order in [Little, Big] {
+                for (setting, expected) in [(0, CameraCorrectionDisabled), (1, Applied), (17, Applied)] {
+                    let mut arw = Arw::new(model, order);
+                    arw.plain = plain(&TELE, setting);
+                    arw.sr2 = Some(encrypted(&TELE, setting));
+                    let raw = decode(&arw.build());
+                    assert_eq!(sony(&raw).distortion.table.value, Some(TELE));
+                    assert_eq!(sony(&raw).distortion.status, expected, "{model} {order:?} {setting}");
+                    assert_eq!(raw.opcodes.list3.len(), usize::from(expected == Applied));
                 }
             }
         }
@@ -1033,6 +1053,28 @@ mod tests {
             assert_eq!(only_legacy.opcodes.list3, legacy.opcodes.list3, "{model}");
             assert_eq!(sony(&only_legacy).distortion.status, Applied, "{model}");
             assert_eq!(sony(&only_legacy).extended_distortion.as_ref().map(|e| e.status), Some(NoTable), "{model}");
+        }
+    }
+
+    #[test]
+    fn camera_off_keeps_the_lens_warp_beside_the_opcodes() {
+        // Sony never warps the stored samples: an Off or Low file still carries the warp an Auto file applies
+        for model in ["ILCE-7M3", "ILCE-7RM4A"] {
+            let decode_with = |setting| {
+                let mut arw = Arw::new(model, Little);
+                arw.plain = plain(&TELE, setting);
+                arw.sr2 = Some(encrypted(&TELE, setting));
+                decode(&arw.build())
+            };
+            let auto = decode_with(1);
+            let [warp] = auto.opcodes.list3.as_slice() else { panic!("{model}: Auto applies the warp") };
+            assert_eq!(auto.opcodes.fallback_warp, None);
+            let off = decode_with(0);
+            assert!(off.opcodes.list3.is_empty(), "{model}: the camera did not apply it");
+            assert_eq!(off.opcodes.fallback_warp.as_ref(), Some(warp), "{model}");
+            assert_eq!(sony(&off).distortion.status, SonyLensStatus::CameraCorrectionDisabled);
+            // "no correction parameters available": nothing to trust
+            assert_eq!(decode_with(255).opcodes.fallback_warp, None, "{model}");
         }
     }
 
@@ -1333,7 +1375,7 @@ mod tests {
     fn disagreeing_copies_are_reported_and_the_raw_ifd_wins() {
         for order in [Little, Big] {
             let mut arw = Arw::new("ILCE-7RM4A", order);
-            arw.sr2 = Some(encrypted(&WIDE, 17));
+            arw.sr2 = Some(encrypted(&WIDE, 0));
             let img = decode(&arw.build());
             let s = sony(&img);
             let raw = Some(SonySource::RawIfd);
@@ -1341,7 +1383,7 @@ mod tests {
             assert_eq!(prov(&s.distortion.setting), (true, raw, Valid, Valid, Some(false)));
             assert_eq!(prov(&s.shading.table), (true, raw, Valid, Valid, Some(true)));
             assert_eq!(s.distortion.table.value, Some(TELE));
-            assert_eq!(s.distortion.setting.value.map(|v| v.value), Some(0));
+            assert_eq!(s.distortion.setting.value.map(|v| v.value), Some(17));
             // the validated conversion is unchanged: the raw IFD's table
             let reference: Vec<Opcode> = distortion("ILCE-7RM4A", &TELE, Rect::new(0, 0, 32, 24), Rect::new(2, 2, 30, 20)).into_iter().collect();
             assert_eq!(img.opcodes.list3, reference);
