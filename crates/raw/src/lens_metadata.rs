@@ -28,26 +28,55 @@ pub struct LensMetadata {
 /// in every file inspected.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SonyLensCorrections {
-    /// Shading (vignetting): 16 radial samples whose gain function, radius convention and processing stage are not
-    /// established. Opaque signed data.
+    /// Shading (vignetting): up to 16 radial samples; their presence alone does not authorize a correction.
+    /// Only `samples_per_channel` entries are samples; unused entries are zero.
     pub shading: SonyComponent<[i16; 16]>,
-    /// Lateral chromatic aberration: two 16-sample radial curves. A public analysis reads them as red, then blue,
-    /// relative to green; that is not validated here.
+    /// Lateral chromatic aberration: red and blue curves relative to green, with 11 or 16 radial samples,
+    /// zero-padded to 16 each. Decoded, never applied here.
     pub chromatic_aberration: SonyComponent<[[i16; 16]; 2]>,
-    /// Distortion: 16 radial samples (see `docs/sony-lens-corrections.md` for the validated interpretation).
+    /// Distortion: 11 or 16 radial samples, zero-padded to 16 (see `samples_per_channel`).
     pub distortion: SonyComponent<[i16; 16]>,
+    /// Alternate 19-knot distortion record found in newer body/lens combinations. Its presence
+    /// does not authorize a warp; the legacy component's status describes only the legacy table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended_distortion: Option<SonyExtendedDistortion>,
     /// Whether the encrypted `SR2SubIFD` was found and decrypted. `false`: no copies to fall back on or compare.
     pub sr2_read: bool,
     /// The framing and coding the tables have to be interpreted against.
     pub geometry: SonyLensGeometry,
 }
 
+/// Independently observed encrypted SR2 fields `0x7983` and `0x7984`. These are a separate
+/// distortion record, not a second copy of `0x7037`/`0x7982`. Synthetic A1 II exports respond
+/// to the 19-knot table while ignoring changes to the legacy table, so a usable record takes that
+/// table's place; the two records must never compose two corrections.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SonyExtendedDistortion {
+    /// Older diagnostic archives did not select or convert this record.
+    #[serde(default = "extended_unvalidated")]
+    pub status: SonyLensStatus,
+    /// Exact SHORT\[2\] values. Observed pairs include [0/1/17, 11/16] and [65535, 65535].
+    /// Keep undocumented values intact rather than inferring processing history or geometry.
+    pub setting: SonyField<[u16; 2]>,
+    /// Exact SSHORT\[20\] layout headed by 19, followed by 19 signed knots. A zero prefix
+    /// is retained as a rejected/unavailable table, never confused with 19 neutral knots.
+    pub table: SonyField<[i16; 19]>,
+}
+
+fn extended_unvalidated() -> SonyLensStatus {
+    SonyLensStatus::NotValidatedComponent
+}
+
 /// One correction component: the camera's setting, its table, and whether LightCraft applies it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SonyComponent<T> {
     pub setting: SonyField<SonySetting>,
-    /// The table's samples after the leading sample count, which must equal their number.
+    /// The table's active samples after the leading count, zero-padded to the fixed storage capacity.
     pub table: SonyField<T>,
+    /// Active radial knots per channel (11 or 16), excluding storage padding. `None` when the table was refused
+    /// or absent. Older serialized records omit this field and, when a table exists, contain 16 active knots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples_per_channel: Option<u8>,
     pub status: SonyLensStatus,
 }
 
@@ -97,10 +126,11 @@ pub enum SonyCopy {
 pub enum SonyFieldError {
     /// Another TIFF field type than SSHORT (8) for a table, or SHORT (3) / SSHORT for a setting.
     FieldType(u16),
-    /// Another number of values than the supported layout's: 17 (shading, distortion), 33 (CA) or 1 (setting).
+    /// Another number of values than the supported layout's: 17 (legacy shading/distortion),
+    /// 33 (CA), 20 (alternate distortion), or 1/2 (setting).
     Count(u64),
-    /// The leading sample count is not the layout's 16 (32 for CA). Older bodies store 11 (22) samples padded to the
-    /// same length, a layout that is not interpreted; a count of 0 goes with an "unavailable" setting.
+    /// The leading sample count is not 11/16 (22/32 for CA), or 19 for alternate distortion. A count of 0 goes with an
+    /// "unavailable" setting and does not describe a usable table.
     CountPrefix(i16),
     /// The values lie outside the file (raw IFD) or the decrypted block (`SR2SubIFD`).
     OutsideData,
@@ -137,21 +167,25 @@ pub enum SonySettingMeaning {
 /// Whether a component is applied, and if not, why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SonyLensStatus {
-    /// Converted into the image's `OpcodeList3` (ILCE-7RM4A, ILCE-7RM6 or eligible full-frame ILCE-7CR Bayer distortion).
+    /// Converted into the image's `OpcodeList3` for a validated camera and shooting mode.
     Applied,
+    /// The alternate record supplied the lens warp; this legacy table is not used.
+    Superseded,
     /// No usable table.
     NoTable,
-    /// Decoded only: no independent validation covers this component's rendering semantics on any body (shading,
-    /// lateral CA).
+    /// Decoded only in the ordinary rendering path: complete component semantics/integration are not validated.
+    /// Lateral CA and selected A1 II shading configurations use separately selected sensor/camera-RGB stages.
     NotValidatedComponent,
-    /// Decoded only: the component is validated on other camera models, not on this one.
+    /// Not an opcode: the component is validated on other camera models, not on this one. Distortion still gets
+    /// the general conversion's warp beside the opcodes ([`crate::OpcodeLists::fallback_warp`]).
     NotValidatedModel,
-    /// Decoded only: the model is validated, but not this coding or framing (linear YCbCr, a non-3:2 crop) or a
-    /// table found only in the `SR2SubIFD`.
+    /// Not an opcode: the model is validated, but not this coding or framing (linear YCbCr, a non-3:2 crop) or a
+    /// table found only in the `SR2SubIFD`. The general conversion applies as for [`Self::NotValidatedModel`].
     NotValidatedMode,
-    /// A7CR distortion is Off, unavailable, missing or unknown. Its uncorrected JPEG and render keep the same geometry.
+    /// A7CR distortion, or the alternate record's setting, is Off, unavailable, missing or unknown: the camera did
+    /// not correct distortion. The general conversion's lens warp, if any, is beside the opcodes.
     CameraCorrectionDisabled,
-    /// Validated scope, but the table is all zeros: a valid no-op, nothing to apply.
+    /// Validated scope with a measured no-op or an all-zero table.
     Neutral,
     /// Validated scope, but the conversion refused this table (values outside the validated range, a degenerate
     /// crop, or a fitted map that misses the table or folds).

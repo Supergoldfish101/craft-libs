@@ -569,6 +569,25 @@ fn dng_default_crop(raw: &Ifd, w: usize, h: usize) -> Option<Rect> {
     None
 }
 
+/// The optical reference rectangle the lens tables address: the DNG-style default crop when the file records one.
+/// Same-storage A7R II files place their origin at (8,8) although they carry no crop tags; a partial or malformed
+/// crop record must not trigger that.
+fn lens_reference(raw: &Ifd, model: &str, crop: Rect, w: usize, h: usize, compression: u16) -> Rect {
+    if let Some(reference) = dng_default_crop(raw, w, h) {
+        return reference;
+    }
+    if model == "ILCE-7RM2"
+        && matches!(compression, 1 | 32767)
+        && (w, h) == (8000, 5320)
+        && crop == Rect::new(0, 0, 7952, 5304)
+        && [CROP_TOP_LEFT, CROP_SIZE, t::DEFAULT_CROP_ORIGIN, t::DEFAULT_CROP_SIZE].iter().all(|&tag| raw.get(tag).is_none())
+    {
+        Rect::new(8, 8, 7952, 5304)
+    } else {
+        crop
+    }
+}
+
 /// A rectangle exactly as an origin tag and a size tag record it (two values each), when both exist and fit `usize`.
 fn recorded_rect(raw: &Ifd, origin: u16, size: u16) -> Option<Rect> {
     let (Some(origin), Some(size)) = (raw.u64s(origin), raw.u64s(size)) else { return None };
@@ -641,6 +660,26 @@ fn declared_arw2_curve(raw: &Ifd, compression: u16, one_byte_per_sample: bool) -
         return Err(RawError::Unsupported("Sony ARW2 with an invalid tone curve".into()));
     }
     Ok(curve)
+}
+
+/// The image crop: Sony's crop tags, else the default crop (MakerNote, Exif size), else the old `SR2SubIFD`'s.
+fn image_crop(
+    raw: &Ifd,
+    exif: Option<&Ifd>,
+    note: Option<&makernote::MakerNote>,
+    sr2: Option<&crate::sr2::SubIfd>,
+    (w, h): (usize, usize),
+    packed12: bool,
+) -> Rect {
+    match (raw.u64s(CROP_TOP_LEFT).as_deref(), raw.u64s(CROP_SIZE).as_deref()) {
+        (Some([x, y]), Some([cw, ch])) if *cw > 0 && *ch > 0 => Rect::new(*x as usize, *y as usize, *cw as usize, *ch as usize).clipped(w, h),
+        _ => {
+            let exif_size = exif.and_then(|e| Some((e.u64(t::PIXEL_X_DIMENSION)?, e.u64(t::PIXEL_Y_DIMENSION)?)));
+            let crop = default_crop(raw, note, exif_size, w, h, packed12);
+            // no crop from any other source: the old SR2SubIFD's
+            if crop == Rect::new(0, 0, w, h) { sr2.and_then(|s| sr2_old_crop(s, w, h)).unwrap_or(crop) } else { crop }
+        }
+    }
 }
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawImage> {
@@ -788,20 +827,12 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
         .or_else(|| rggb_gains(&sr2()?.shorts(WB_RGGB)?))
         .or_else(|| mn.as_ref().and_then(|m| tag2010_wb(body, m.ifd.bytes(MN_TAG2010)?, m.order)))
         .or_else(|| sr2_old_wb(sr2()?));
-    let crop = match (raw.u64s(CROP_TOP_LEFT).as_deref(), raw.u64s(CROP_SIZE).as_deref()) {
-        (Some([x, y]), Some([cw, ch])) if *cw > 0 && *ch > 0 => Rect::new(*x as usize, *y as usize, *cw as usize, *ch as usize).clipped(w, h),
-        _ => {
-            let exif_size = tiff.exif().and_then(|e| Some((e.u64(t::PIXEL_X_DIMENSION)?, e.u64(t::PIXEL_Y_DIMENSION)?)));
-            let crop = default_crop(raw, mn.as_ref(), exif_size, w, h, packed12);
-            // no crop from any other source: the old SR2SubIFD's
-            if crop == Rect::new(0, 0, w, h) { sr2().and_then(|s| sr2_old_crop(s, w, h)).unwrap_or(crop) } else { crop }
-        }
-    };
+    let crop = image_crop(raw, tiff.exif(), mn.as_ref(), sr2(), (w, h), packed12);
     // The lens-correction record. The distortion table is centred on the DNG-style default crop when the file has
     // one: on the ILCE-7RM4A it starts at x = 32 where Sony's crop tags (the image crop, unchanged) start at 0, and
     // the warp was validated against Sony's exports with that centre. The opcode's centre is in active-area
     // coordinates, so it stays on the optical centre whichever crop frames the image.
-    let reference = dng_default_crop(raw, w, h).unwrap_or(crop);
+    let reference = lens_reference(raw, &model, crop, w, h, info.compression);
     let geometry = SonyLensGeometry {
         storage_width: w,
         storage_height: h,
@@ -815,11 +846,12 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
     };
     // decrypted for the copies' agreement check too, not only when a plain field is missing: a few dozen kB, found by
     // reading only three `SR2Private` entries (see `sr2::SubIfd::read`)
-    let (mut sony_lens, warp) = crate::arw_lens::corrections(bytes, tiff.order, (raw, tiff.bigtiff), sr2(), &model, geometry);
+    let (mut sony_lens, warp, fallback_warp) =
+        crate::arw_lens::corrections_and_off_warp(bytes, tiff.order, (raw, tiff.bigtiff), sr2(), &model, geometry);
     // The ILCE-7RM6's tables follow other conventions, measured against its camera JPEGs ([`crate::arw_lens_rm6`]);
-    // its allowlist and `arw_lens`'s are disjoint, so at most one of them produces an opcode. Both the image framing
-    // and the table geometry must stay within the validated 3:2 scope.
-    let rm6: Vec<crate::Opcode> = if linear_rgb || !crate::arw_lens::is_3_2(crop) {
+    // a warp `arw_lens` selected takes precedence. Both the image framing and the table geometry must stay within the
+    // validated 3:2 scope.
+    let rm6: Vec<crate::Opcode> = if linear_rgb || !crate::arw_lens::is_3_2(crop) || warp.is_some() {
         Vec::new()
     } else {
         // the lens and focal length as Exif states them (LensModel, FocalLength in the Exif IFD or IFD0)
@@ -861,7 +893,12 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
         linearization_table: None,
         pixel_aspect: 1.0,
         // only validated components become opcodes (see `arw_lens`, and `arw_lens_rm6` for the ILCE-7RM6)
-        opcodes: OpcodeLists { list3: warp.into_iter().chain(rm6).collect(), ..Default::default() },
+        // the lens warp the camera did not apply rides alongside, unless another map already corrects the lens
+        opcodes: OpcodeLists {
+            fallback_warp: fallback_warp.filter(|_| rm6.is_empty()),
+            list3: warp.into_iter().chain(rm6).collect(),
+            ..Default::default()
+        },
         camera: Camera::from_ifd0(ifd0),
         cinema: Default::default(),
         lens_metadata: LensMetadata { sony: sony_lens },

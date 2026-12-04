@@ -218,6 +218,12 @@ pub struct OpcodeLists {
     pub list1: Vec<Opcode>,
     pub list2: Vec<Opcode>,
     pub list3: Vec<Opcode>,
+    /// Not a DNG opcode: a Sony file's lens warp that no validated conversion put in `list3`, made by the general
+    /// conversion for a body or mode the validated ones do not cover. `list3` keeps describing what a validated camera
+    /// did; a renderer that corrects the lens applies this when `list3` has no warp. The DNG reader leaves it `None`
+    /// and the writer never writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_warp: Option<Opcode>,
 }
 
 struct Rd<'a> {
