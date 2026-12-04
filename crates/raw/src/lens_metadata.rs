@@ -17,9 +17,178 @@ pub struct LensMetadata {
     /// encrypted `SR2SubIFD` copies. `None` when neither directory holds any of them.
     #[serde(default)]
     pub sony: Option<SonyLensCorrections>,
+    /// Separate Sony MakerNote camera-menu settings. These can exist without lens tables and are not
+    /// declarations that the corresponding corrections have changed stored RAW pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sony_camera_settings: Option<SonyCameraSettings>,
+    /// Candidate capture-gain data from a measured Sony MakerNote layout. Diagnostic only: its
+    /// presence is not a declaration that every supported storage mode has applied these gains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sony_capture_gains: Option<SonyCaptureGains>,
+    /// Older signature-selected Sony capture-gain layout, kept in its original Q12 units. Its adjacent
+    /// parameters are not the newer record's radius/center fields. Diagnostic only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sony_capture_gains_q12: Option<SonyCaptureGainsQ12>,
+    /// Three 32-knot curves and the native optical slot in the newer 0x9416 layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sony_capture_gains_q11: Option<Box<SonyCaptureGainsQ11>>,
 }
 
-/// Sony's in-file lens-correction record: three independent components, each a camera setting and a radial table.
+impl LensMetadata {
+    /// Whether the 16-word Sony shading table restates the recorded green
+    /// capture curve as Q14 attenuation. Pixel measurements still establish
+    /// when the capture gain has affected the samples.
+    pub fn sony_shading_matches_capture_gain(&self) -> bool {
+        let Some(shading) = self.sony.as_ref().map(|sony| &sony.shading) else { return false };
+        let Some(words) = shading.table.value else { return false };
+        let matches = |gains: [u32; 32], unity: u32| {
+            words
+                .into_iter()
+                .zip(gains.into_iter().step_by(2))
+                .all(|(word, gain)| gain >= unity && i64::from(word) == 16384 * i64::from(gain - unity) / i64::from(gain))
+        };
+        self.sony_capture_gains_q12.as_ref().is_some_and(|g| matches(g.gains_q12[1].map(u32::from), 4096))
+            || self.sony_capture_gains.as_ref().is_some_and(|g| matches(g.gains_q16[1], 65536))
+    }
+}
+
+/// The 4416-byte 0x9416 Q11 layouts with signatures `[8, 128, 90, 13]` and `[9, 128, 98, 13]`.
+/// The recorded plane order is preserved. Unity is 2048.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SonyCaptureGainsQ11 {
+    pub gains_q11: [[u16; 32]; 3],
+    /// Shared sensor-coordinate center in the measured captures.
+    pub center: [u16; 2],
+    pub native_shading: SonyNativeShading,
+}
+
+/// Stored values from measured `0x9405` Q12 layouts. The source layout stays explicit because
+/// the adjacent parameters need not have the same interpretation across record versions.
+/// A record alone cannot establish the capture or optical coordinates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SonyCaptureGainsQ12 {
+    /// Older saved records omit this field and use the original 2300-byte layout.
+    #[serde(default, skip_serializing_if = "SonyCaptureGainsQ12Layout::is_standard")]
+    pub layout: SonyCaptureGainsQ12Layout,
+    /// Original ARW sample precision. A lossless DNG may store 12-bit or 14-bit source samples in
+    /// 16-bit words. Older DNG archives omit this evidence and cannot select a precision-specific map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bits: Option<u32>,
+    /// Four 32-knot arrays; 4096 denotes unity. Preserve the recorded plane order,
+    /// or copy the shared sequence to each plane for the single-sequence layout.
+    /// The measured RX1 Off descriptor leaves all phases at unity.
+    pub gains_q12: [[u16; 32]; 4],
+    /// Eight adjacent four-word groups, including unknown/sentinel values.
+    /// The single-sequence layout has no such groups and leaves these zero.
+    pub parameters: [[u16; 4]; 8],
+    /// Sixteen signed native attenuation words, distinct from the capture gains.
+    /// Some 2048-byte compact-camera records mark this slot absent and contain unrelated
+    /// bytes there. Older archived arrays deserialize as `Some` without a format migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_shading: Option<[i16; 16]>,
+    /// Three layout-specific descriptor bytes, preserved without assigning processing-history semantics.
+    pub native_flags: [u8; 3],
+}
+
+/// Measured Q12 record layout; this does not select a rendering formula.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SonyCaptureGainsQ12Layout {
+    /// 2300 bytes, signature 0xa3; gains/parameters/native words at 440/708/860.
+    #[default]
+    Standard2300,
+    /// 1992 bytes, signature 0x88 and native-table discriminator at 840;
+    /// gains/parameters/native words at 452/720/842.
+    Legacy1992,
+    /// 2048 bytes with a measured revision (0x89, 0x8a, 0x8b, 0x8e, 0x90 or 0x91).
+    /// Revision-specific offsets and the native-slot discriminator remain explicit.
+    Legacy2048 { revision: u8 },
+    /// Early revisions 3 and 5, with one shared 32-word sequence at byte 1546.
+    LegacySingle { bytes: u16 },
+}
+
+impl SonyCaptureGainsQ12Layout {
+    fn is_standard(&self) -> bool {
+        *self == Self::Standard2300
+    }
+}
+
+/// Four-plane record from four observed signatures of the decoded 4416-byte `0x9416` block.
+/// Layout selection follows the signature, not the camera name or lens age.
+/// These are stored values, not a rendering prescription.
+/// The A1 II wall series supports Q16 gains; radial spacing, channel calibration and other modes
+/// still need validation. Do not apply or remove them solely because this record is present.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SonyCaptureGains {
+    /// Four 32-knot arrays; 65536 is unity in the measured A1 II captures. Plane order is preserved.
+    pub gains_q16: [[u32; 32]; 4],
+    /// Four adjacent values, preserved without assigning an unverified radius formula.
+    pub radius_parameters: [u16; 4],
+    /// Per-plane [x, y] values matching native sensor crop centers in the measured files.
+    /// They need not be coordinates of a resized/lossless-M/S decoded image.
+    pub centers: [[u16; 2]; 4],
+    /// Native attenuation copy and format marker from the same measured MakerNote block.
+    /// Absent in older serialized records; its presence alone does not authorize correction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_shading: Option<SonyNativeShading>,
+}
+
+/// Stored native lens-table slot from measured 4416-byte `0x9416` layouts.
+/// Older layouts store only 16 words before their marker; newer layouts store 32 plus an endpoint.
+/// In measured A1 II files, `[1, 1]` accompanies 16 values and stored zero padding; `[2, 2]` accompanies
+/// an interleaved 33-value curve. Other markers need not identify a usable copy (RX1R III's
+/// `[1, 0]` slot is zero despite a nonzero raw table). Retain them without guessing their meaning.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SonyNativeShading {
+    /// Number of words physically stored in `values`, excluding the endpoint: 16 or 32.
+    /// Missing in older LightCraft archives, which supported only the 32-word layout.
+    #[serde(default = "native_shading_samples", skip_serializing_if = "native_shading_full")]
+    pub stored_samples: u8,
+    /// Unstored tail words are normalized to zero; consult `stored_samples` before interpreting.
+    pub values: [i16; 32],
+    /// Zero when absent from the 16-word layout.
+    pub endpoint: i16,
+    pub marker: [u8; 2],
+}
+
+fn native_shading_samples() -> u8 {
+    32
+}
+
+fn native_shading_full(samples: &u8) -> bool {
+    *samples == 32
+}
+
+/// Capture settings from Sony MakerNote LONG\[1\] tags 0x2011, 0x2012 and 0x2013.
+/// Kept separately from raw/SR2 table settings: the A1 II wall pair records raw shading 272 in both
+/// Off and Auto captures. Do not infer these settings from the presence or contents of a table.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SonyCameraSettings {
+    pub shading: SonyCameraSetting,
+    pub chromatic_aberration: SonyCameraSetting,
+    pub distortion: SonyCameraSetting,
+}
+
+/// A recorded camera setting, not a processing-history flag. Auto does not universally mean baked
+/// into RAW, and Off does not mean that the lens table is absent. Documented values are 0, 2 and u32::MAX;
+/// the A1 II's shading Low value 3 is verified by a controlled capture series.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SonyCameraSetting {
+    /// No entry in the parsed MakerNote (also when the note cannot be parsed).
+    #[default]
+    Absent,
+    Off,
+    Auto,
+    /// Shading value 3 on ILCE-1M2 only; verified against the photographer's Off/Auto/Low sequence.
+    Low,
+    Unavailable,
+    /// Preserve undocumented values, including 1; do not guess that they mean Off or Low.
+    Unknown(u32),
+    /// A parsed entry with an unsupported type or count.
+    Rejected(SonyFieldError),
+}
+
+/// Sony's in-file lens-correction record: three independent components, each a raw/SR2 setting and a radial table.
 ///
 /// Tag identities and storage types from the ExifTool EXIF / Sony tag-name documentation: raw-IFD `0x7031` / `0x7032`
 /// (shading, "VignettingCorrection" / "VignettingCorrParams"), `0x7034` / `0x7035` (lateral chromatic aberration),
@@ -42,9 +211,10 @@ pub struct SonyLensCorrections {
     pub geometry: SonyLensGeometry,
 }
 
-/// One correction component: the camera's setting, its table, and whether LightCraft applies it.
+/// One correction component: its raw/SR2 setting, its table, and whether LightCraft applies it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SonyComponent<T> {
+    /// Raw/SR2 table setting, which can differ from the camera-menu setting in `SonyCameraSettings`.
     pub setting: SonyField<SonySetting>,
     /// The table's samples after the leading sample count, which must equal their number.
     pub table: SonyField<T>,
@@ -95,7 +265,8 @@ pub enum SonyCopy {
 /// Why a present field was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SonyFieldError {
-    /// Another TIFF field type than SSHORT (8) for a table, or SHORT (3) / SSHORT for a setting.
+    /// Another TIFF field type than SSHORT (8) for a table, SHORT (3) / SSHORT for a raw/SR2 setting,
+    /// or LONG (4) for a MakerNote camera setting.
     FieldType(u16),
     /// Another number of values than the supported layout's: 17 (shading, distortion), 33 (CA) or 1 (setting).
     Count(u64),
@@ -111,7 +282,8 @@ pub enum SonyFieldError {
     NegativeSetting(i16),
 }
 
-/// A camera correction setting: the stored number and its documented meaning.
+/// A raw/SR2 correction setting: the stored number and its documented meaning. This is not necessarily
+/// the camera-menu setting: shading 272 was observed with MakerNote shading both Off and Auto.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SonySetting {
     pub value: u16,

@@ -90,6 +90,10 @@ mod arw6_curve;
 #[cfg(all(test, feature = "arw"))]
 mod arw6_testenc;
 #[cfg(feature = "arw")]
+mod arw_camera_settings;
+#[cfg(feature = "arw")]
+mod arw_capture_gains;
+#[cfg(feature = "arw")]
 mod arw_lens;
 #[cfg(feature = "arw")]
 mod arw_lens_rm6;

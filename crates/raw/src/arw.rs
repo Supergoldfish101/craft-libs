@@ -99,7 +99,7 @@ pub(crate) fn dynamic_range_optimizer(note: &makernote::MakerNote) -> Option<boo
 /// Verified on 15 files from 13 bodies covering seven `Tag2010` layouts: the deciphered `SonyISO` field encodes
 /// the Exif ISO (`100 · 2^(16 − v/256)`), the green level is 255–256 throughout, and on the ILCE-7M3 the deciphered
 /// `WB_RGBLevels` equal the plain raw-IFD `0x7313` levels.
-const DECIPHER: [u8; 256] = {
+pub(super) const DECIPHER: [u8; 256] = {
     let mut inv = [0u8; 256];
     let mut p = 0usize;
     while p < 256 {
@@ -777,10 +777,15 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
     };
     let black = BlackLevel { values: black.values.iter().map(|v| v * unit).collect(), ..black };
     let model = ifd0.string(t::MODEL).unwrap_or_default();
-    let mn = tiff
-        .exif()
-        .and_then(|e| e.get(t::MAKER_NOTE))
-        .and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &ifd0.string(t::MAKE).unwrap_or_default()));
+    let mn_entry = tiff.exif().and_then(|e| e.get(t::MAKER_NOTE));
+    let mn =
+        mn_entry.and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &ifd0.string(t::MAKE).unwrap_or_default()));
+    // the capture-gain diagnostics only from a note whose gain tags are not repeated (see `gain_tag_repeated`)
+    let gains_note = mn.as_ref().filter(|note| {
+        let header = if note.kind == makernote::MakerNoteKind::Sony { 12 } else { 0 };
+        let ifd = mn_entry.map_or(0, |e| e.offset).saturating_add(header);
+        !crate::arw_capture_gains::gain_tag_repeated(bytes, ifd, note.order)
+    });
     let body = sony_body(&ifd0.string(t::MAKE).unwrap_or_default(), &model, mn.as_ref());
     let wb = raw
         .f64s(WB_RGGB)
@@ -834,6 +839,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
         // distortion only: its lateral CA planes are off (see `arw_lens_rm6::lens_opcodes`)
         record.distortion.status = crate::lens_metadata::SonyLensStatus::Applied;
     }
+    let sony_camera_settings = mn.as_ref().and_then(|note| crate::arw_camera_settings::read(&note.ifd, &model));
     let img = RawImage {
         format: RawFormat::Arw,
         width: w,
@@ -864,7 +870,27 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
         opcodes: OpcodeLists { list3: warp.into_iter().chain(rm6).collect(), ..Default::default() },
         camera: Camera::from_ifd0(ifd0),
         cinema: Default::default(),
-        lens_metadata: LensMetadata { sony: sony_lens },
+        lens_metadata: LensMetadata {
+            sony: sony_lens,
+            sony_camera_settings: sony_camera_settings.clone(),
+            sony_capture_gains: gains_note.and_then(|note| crate::arw_capture_gains::read(&note.ifd)),
+            sony_capture_gains_q12: gains_note
+                .and_then(|note| {
+                    if model == "SLT-A58" {
+                        return crate::arw_capture_gains::read_slt_nominal(&note.ifd, &model, sony_camera_settings.as_ref()?.shading);
+                    }
+                    crate::arw_capture_gains::read_q12(&note.ifd).or_else(|| {
+                        let setting = sony_camera_settings.as_ref()?.shading;
+                        crate::arw_capture_gains::read_slt_nominal(&note.ifd, &model, setting)
+                            .or_else(|| crate::arw_capture_gains::read_early_rx1(&note.ifd, &model, setting))
+                    })
+                })
+                .map(|mut capture| {
+                    capture.source_bits = Some(bits);
+                    capture
+                }),
+            sony_capture_gains_q11: gains_note.and_then(|note| crate::arw_capture_gains::read_q11(&note.ifd)).map(Box::new),
+        },
         level_sources: crate::LevelSources { black: black_source, white: white_source },
         notices: crate::RawNotices { assumed_cfa: assumed_cfa && !linear_rgb, ..Default::default() },
     };
