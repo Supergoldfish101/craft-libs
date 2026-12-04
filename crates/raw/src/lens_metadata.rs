@@ -158,7 +158,8 @@ pub enum SonyLensStatus {
     Rejected,
 }
 
-/// The framing and coding evidence for interpreting the tables, all in raw-frame pixels.
+/// The framing and coding evidence for interpreting the tables. The image crop and reference
+/// use raw-frame pixels. A high-resolution Pixel Shift ARQ can record single-shot crop tags.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SonyLensGeometry {
     /// The stored raw frame, including any padding (lossless L files are padded).
