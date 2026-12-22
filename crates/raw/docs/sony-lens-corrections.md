@@ -13,8 +13,11 @@ aberration (CA) and distortion, each as a camera setting and a radial table, wit
 bodies: **ILCE-7RM4A (A7R IVA)**, **ILCE-7M3 (A7 III)** and **ILCE-7CR (A7CR)**. The A7R IVA keeps its existing Bayer 3:2 conversion,
 validated with the FE 24-105mm F4 G OSS and FE 200-600mm F5.6-6.3 G OSS; the A7 III uses the same conversion, validated
 with the FE 16-35mm F4 ZA OSS, FE 28-70mm F3.5-5.6 OSS and FE 50mm F1.8 ([ILCE-7M3 validation](#ilce-7m3-validation)). The A7CR uses a separate conversion,
-limited to full-frame Bayer 3:2 files with distortion Auto or forced Auto. Apart from the separate ILCE-7RM6 converter, other models and shading and CA on every model are
-decoded only: no warp, vignetting or CA correction is added for them. The decoded record stays with the image
+limited to full-frame Bayer 3:2 files with distortion Auto or forced Auto. Apart from the separate ILCE-7RM6 converter, no other
+model's distortion becomes an opcode, and shading and CA are decoded only on every model: no vignetting or CA correction
+is added. Every other model's distortion table goes through one general conversion that names no camera or lens; its
+warp is offered beside the opcodes as `OpcodeLists::fallback_warp`, never inside them
+([General conversion and `fallback_warp`](#general-conversion-and-fallback_warp)). The decoded record stays with the image
 (`RawInfo::lens_metadata` / `RawImage::lens_metadata`, types in `src/lens_metadata.rs`, decoder in
 `src/arw_lens.rs`) for diagnostics and for the validation work described below.
 
@@ -22,9 +25,13 @@ The applied distortion is converted into `OpcodeList3` / `WarpRectilinear`, so t
 control, CPU/GPU optics path, EXIF orientation handling, and DNG export use the same correction. Linear YCbCr ARWs
 and non-3:2 camera crops are excluded pending validation. An aspect crop may retain the full-frame radial
 normalization; the decoder does not guess that relationship. Tables of other lengths and rejected tables remain
-uncorrected, and a table found only in the encrypted `SR2SubIFD` is never applied. The camera's distortion Off
-setting does not erase its table. A7CR Off, missing, unavailable and unknown settings produce no warp. The A7R IVA's
-existing behavior is unchanged. Newly imported photos use LightCraft's existing embedded-profile default
+uncorrected by the validated conversions, and a table found only in the encrypted `SR2SubIFD` never becomes an opcode.
+The camera's distortion Off setting does not erase its table, and Sony never warps the stored samples: the setting
+only says whether the camera corrected its own JPEG. On a validated body a file whose camera did not correct
+distortion gets no opcode; its validated warp is offered as `fallback_warp` instead. That covers A7CR Off and unknown
+settings, and A7R IVA and A7 III files whose two copies of the setting agree on Off. For those two bodies this
+moves an Off file's warp out of `OpcodeList3`; every other file of theirs decodes as before. On the A7CR a
+missing or unavailable setting gives no warp. Newly imported photos use LightCraft's existing embedded-profile default
 (enabled); the profile correction control can disable or adjust it.
 
 ## What is decoded
@@ -57,28 +64,151 @@ existing behavior is unchanged. Newly imported photos use LightCraft's existing 
   0 Off, 1 Auto, 255 unavailable; distortion 0 Off, 1 Auto, 17 Auto fixed by the lens, 255 unavailable. Any other value
   is `Unknown(value)`, never Off (the A7CR's Low shading setting has no documented number). Values are not read as
   bit masks. Off does not mean absent: the table is still recorded.
-- **Only the 16-sample (CA: 2 × 16) layout is interpreted.** Many bodies store 11 (CA: 22) samples padded into the
-  same 17 (33) values: older compacts and bodies such as the DSC-RX100 III and ILCE-3500, and the ILCE-7M4's APS-C
-  captures (its full-frame captures carry 16). Those tables are refused as `CountPrefix(11)` and stay
-  uninterpreted. An all-zero table is kept: it is a valid no-op, not a sign of an unsupported lens.
+- **11- and 16-sample layouts are both read.** Many bodies store 11 (CA: 22) samples padded into the same 17 (33)
+  values: older compacts and bodies such as the DSC-RX100 III and ILCE-3500, and the ILCE-7M4's APS-C captures (its
+  full-frame captures carry 16). The active count is kept as `samples_per_channel`. The padding is discarded and does
+  not take part in comparing the two copies, but a different active count is a disagreement. CA's second 11-sample
+  curve starts right after the first, not at storage slot 16. Only 16-sample distortion tables reach a validated
+  conversion; the general conversion takes either. Any other count is refused (`CountPrefix`). An all-zero table is
+  kept: it is a valid no-op, not a sign of an unsupported lens.
 - **Framing evidence travels with the tables:** the stored frame (padding included), Sony's crop tags and the DNG
   default crop as recorded, the image crop, the reference rectangle the distortion conversion is centred on and
   normalized to (the default crop when present, else the image crop), compression, whether the data is linear
   YCbCr (lossless M/S), and whether both crops are native 3:2.
 - **Per-component status.** `Applied` (converted into an opcode), `NoTable`, `NotValidatedComponent` (shading and CA
   on every body), `NotValidatedModel`, `NotValidatedMode` (linear YCbCr, non-3:2 framing, or a distortion table found
-  only in the `SR2SubIFD`), `Neutral` (all-zero table in the validated scope) and `Rejected` (the validated
-  conversion refused the table). A readable table never implies a usable correction; only `Applied` components
-  become opcodes.
+  only in the `SR2SubIFD`), `Neutral` (all-zero table in the validated scope), `Rejected` (the validated
+  conversion refused the table) and `Superseded` (the alternate record below took the table's place). A readable
+  table never implies a usable correction; only `Applied` components become opcodes. A `NotValidatedModel` or
+  `NotValidatedMode` distortion table still gets the general conversion's warp, if it passes that conversion's checks.
 
-For the A7CR, `CameraCorrectionDisabled` records an Off, missing, unavailable or unknown setting. APS-C,
-aspect crops and lossless M/S remain `NotValidatedMode`. The raw IFD's correction table is required.
+`CameraCorrectionDisabled` records a camera that did not correct distortion: on the A7CR an Off, missing, unavailable
+or unknown setting; on the A7R IVA and A7 III both copies agreeing on Off; in the alternate record a switch of 0. For
+the A7CR, APS-C, aspect crops and lossless M/S remain `NotValidatedMode`. The raw IFD's correction table is required.
 
 The A7R IVA's applied path is unchanged: its conversion still receives the raw IFD's `0x7037` table exactly as the
 TIFF reader parsed it, with the same model, framing and fit checks, and produces the same warp. A repeated tag keeps
 the reader's choice and is only flagged, and a table the reader never reads (past its entry limit) is reported but
 never applied, so already-catalogued photos, their previews and their stored lens data stay consistent with a fresh
-decode.
+decode. The one change is a file whose two copies of the setting agree on Off: its warp moves to `fallback_warp`, so a
+renderer or DNG export that reads only `OpcodeList3` no longer corrects it.
+
+## General conversion and `fallback_warp`
+
+Sony's tables describe the lens whatever the camera did with its own JPEG, and the files of most bodies carry them. One
+general conversion turns any body's distortion table into a warp. It names no camera or lens. No camera's output has
+validated it for every body, so its warp never enters `OpcodeList3`. It goes in `OpcodeLists::fallback_warp`, a field
+that is not a DNG opcode list: the DNG reader leaves it empty and the DNG writer never writes it. A renderer that
+corrects the lens applies `fallback_warp` when `OpcodeList3` has no warp; `OpcodeList3` keeps describing what a validated
+camera did. `craft_raw::sony::accepted_copy` exposes the copy rule below, so a reader can apply it to other components.
+
+| File | `OpcodeList3` | `fallback_warp` | Distortion status |
+|---|---|---|---|
+| Validated body and mode, camera corrected distortion | Validated warp | None | `Applied` |
+| Validated body and mode, camera did not (see the introduction) | None | Validated warp | `CameraCorrectionDisabled` |
+| ILCE-7RM6 converter applies | Its warp | None | See its page |
+| Any other body, or a validated body outside its mode | None | General conversion, if accepted | `NotValidatedModel`, `NotValidatedMode` |
+| Usable alternate record (below) | None | Alternate record's warp | `Superseded` |
+| Any other body whose setting is missing or unavailable, whose copies disagree, or whose table is refused | None | None | — |
+
+**The rule.** With radius `r` normalized to the optical reference's half diagonal and the table's `n` active knots
+(11 or 16) spaced evenly from `r = 0` to `r = 1`:
+
+```
+f(r) = 1 + interpolate(table[0..n], r) / 16384
+source = centre + (output - centre) * zoom * f(r)
+zoom = 1 / max(f(r)) over radii on the reference's rectangular border
+```
+
+This is the A7R IVA formula (*Clean-room evidence* below) with 11 knots allowed, a frame rule in place of a model
+list, and its own acceptance checks. A table is converted only when all of these hold:
+
+- Both copies of the table and of the setting agree, or the encrypted `SR2SubIFD` holds the file's only copy (earlier
+  bodies write no raw-IFD copy). A damaged or repeated raw-IFD entry is never replaced by the other copy.
+- The setting is recorded and not unavailable (255). Otherwise its value does not matter: Off, Auto and an unknown
+  value give the same warp, because the setting only says what the camera did.
+- The table has 11 or 16 active knots, is not all zero, and keeps every knot within ±4096 (±25 %).
+- The file has an optical reference (below).
+- A four-term `WarpRectilinear` stays within 0.25 px of the table at a 1440 px wide preview, checked at 32,768 radii,
+  and never folds. A curve it cannot follow, such as a moustache, takes a degree-14 `WarpRectilinear2` within 0.30 px
+  under the same dense and fold checks. Anything else gets no warp.
+
+**The optical reference** is the frame a table's radius is normalized to: the sensor's own frame.
+
+- The recorded reference (the default crop, else the image crop) is used when it is 3:2 and covers at least 85 % of
+  the stored frame each way, or when it has any shape and covers 95 % (a 4:3 sensor). Lossless files pad their storage,
+  hence the margins. One A7R II storage layout that records no crop tags uses the origin (8, 8).
+- A file with no crop tags whose reference is its image crop (an early body's 16:9 raw) uses the 3:2 frame of the
+  image's width, centred on it.
+- Otherwise there is no reference and no warp. This covers an in-camera crop mode (APS-C on a full-frame body stores
+  about two thirds of the sensor and may keep the full sensor's radius), an aspect crop without a 3:2 reference, and a
+  reference outside the stored image. APS-C files from bodies that store only the APS-C area are covered.
+
+**The alternate record.** Later bodies (observed on the A1 II) also write an encrypted `SR2SubIFD` record:
+`0x7983` SHORT\[2\] holding a switch and a knot count, and `0x7984` SSHORT\[20\] holding 19 followed by 19 signed
+knots. It is a separate record, not a copy of `0x7037`. In synthetic A1 II exports Sony's converter follows it and
+ignores the older table, so where it is usable its warp replaces the older table's, whose status becomes `Superseded`.
+The two never compose.
+
+- The pair `[65535, 65535]` with an empty table says only the older table is available. The record's status is then
+  `NoTable`, and the older table is handled as above.
+- Any other record owns distortion. It is `Rejected` when malformed or half present, or when its switch is not 0, 1 or
+  17 or its count not 11 or 16; it is `Neutral` when all zero. Neither gives a warp, and the older table does not
+  stand in. A switch of 0 gives `CameraCorrectionDisabled`, otherwise `NotValidatedModel`; both give the same warp.
+- Its map applies the frame's zoom before looking up the table. With `r` in half diagonals of the optical reference:
+
+  ```
+  u = r / zoom
+  source(r) = u * (1 + interpolate(knots, u * intervals) / 32768)
+  intervals = 15 per half diagonal for a count of 16, 128/13 for a count of 11
+  ```
+
+  The first knot must be 0, and every knot within ±8192 (±25 %). The zoom fills the frame at its corner, or for a
+  table that is negative there (barrel) at the middle of its short edge. That endpoint rule is measured, not Sony's
+  exact crop, and leaves small differences in scale. The 128/13 spacing is empirical too, not a Sony specification.
+- The four-term warp and, failing it, the degree-14 one must stay within 0.35 px at 1440 px, with the same dense and
+  fold checks. The optical reference rules are the same as for the older table.
+
+**Precedence.** A validated warp in `OpcodeList3` leaves `fallback_warp` empty, and so does an ILCE-7RM6 warp. A usable
+alternate record takes the place of the older table on every body, the validated ones included.
+
+**Evidence.** Sony's desktop converter, run as a black box, exported 16-bit TIFFs with distortion On from containers
+we built. Each container held procedural pixels, identical within a framing, and differed from the others only in
+its distortion record. Local registration measured how far 247 positions moved under each record. The committed
+fixtures keep 35 positions per control (a 7 × 5 grid) and the controls' tables.
+
+- Older table: A7R III and A7R V framings, full frame (16 knots) and APS-C (11 knots, compressed and uncompressed),
+  each with the lens's own curve and a synthetic quadratic of either sign. That makes 15 controls.
+  `general_conversion_matches_independent_sony_exports` keeps the warp within a median 0.08 px and a maximum 0.30 px of
+  the converter at 1440 px.
+- Alternate record: A1 II full frame (uncompressed), APS-C (compressed) and a lossless M/S size. Each has two natural
+  curves (a 20–70 mm zoom and a 50 mm prime) of either sign plus two localized bumps. That makes 18 controls.
+  `the_map_and_its_warp_match_independent_sony_positions` keeps the map within 0.38 px of every position, and the warp
+  within 0.6 px on the 12 smooth curves (the bumps are deliberately too sharp for a polynomial).
+- A photograph: in one A1 II lossless RAW + JPEG pair, the contributor's own, the warp maps the straight edges of a door
+  in the camera's JPEG onto the same edges in the raw frame. `the_warp_matches_original_camera_door_edges` keeps the 280
+  edge points within a median 0.15 px and a maximum 0.4 px at 1440 px. The photograph is not committed; the fixture
+  holds only edge positions.
+- An independent check, posted on [storytold/craft-libs#2125](https://github.com/storytold/craft-libs/pull/2125) and not
+  part of this repository's tests, compared 210 A7 V (ILCE-7M5) RAW + HIF pairs, with the camera's distortion
+  compensation on Auto, in half-size luminance. It also found the 16384 unit right on 53 files whose 16-knot tables
+  start with a positive word. Outer-ring median / worst-tile 90th percentile, in half-size pixels:
+
+  | Lens, frame | Pairs | As stored | With `fallback_warp` |
+  |---|---:|---:|---:|
+  | Tamron 25-200 A075 at 34 mm, full frame | 44 | 2.51 / 4.51 | 0.25 / 0.53 |
+  | FE 50 F1.4 ZA, full frame | 147 | 11.98 / 20.58 | 0.32 / 0.70 |
+  | FE 50 F1.4 ZA, APS-C | 19 | 1.48 / 2.03 | 0.31 / 0.53 |
+
+Synthetic tests cover the rest: an unnamed body, Off and Auto giving the same warp, an unavailable setting giving none,
+a lone `SR2SubIFD` copy accepted and disagreeing copies refused. They also cover an aspect crop keeping the sensor
+frame's warp, in-camera crop modes, 4:3 sensors, references outside the image, unknown counts, the ±25 % bound, folds,
+and the moustache curve taking the higher-order warp. For the alternate record they cover every switch and count, and
+neutral, half-present and "older table only" records.
+
+**Open.** Strongly barrelled wide-angle tables are the least supported case. The general conversion corrects geometry
+only: lateral CA and shading stay decoded, and a luminance comparison cannot see CA. In-camera crop modes get no warp.
+No camera's own output has checked the alternate record's 11-knot spacing; only the converter controls have.
 
 ## What each component still needs
 
@@ -338,7 +468,10 @@ The photographs stay with their owner; none is committed.
 The model check is exact: `ILCE-7RM4` (A7R IV without the A suffix), unknown/missing
 model names, and every other model remain unsupported by this distortion decoder. Matching tag
 numbers and table lengths do not establish the scale, interpolation or crop normalization on another
-body. Support can expand after independent geometry validation; do not add model-name prefix matching.
+body. Support can expand after independent geometry validation; do not add model-name prefix matching. This covers
+the opcodes. The general conversion is deliberately model-free and stays outside them
+([General conversion and `fallback_warp`](#general-conversion-and-fallback_warp)); the *Applied* column below counts
+opcodes only.
 
 The current `cargo xtask corpus --download` manifest contains 25 Sony CC0 samples across 18 bodies,
 including samples 4822 (A7R IVA / 24–105 mm) and 3989 (A9 II / 200–600 mm), each with a pinned SHA-256 that the
