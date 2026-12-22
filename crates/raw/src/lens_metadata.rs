@@ -40,7 +40,7 @@ impl LensMetadata {
     /// when the capture gain has affected the samples.
     pub fn sony_shading_matches_capture_gain(&self) -> bool {
         let Some(shading) = self.sony.as_ref().map(|sony| &sony.shading) else { return false };
-        let Some(words) = shading.table.value else { return false };
+        let Some(words) = shading.table.value.filter(|_| shading.samples_per_channel == Some(16)) else { return false };
         let matches = |gains: [u32; 32], unity: u32| {
             words
                 .into_iter()
